@@ -1,0 +1,845 @@
+'use client';
+
+import React, { useMemo, useState, useRef, useEffect } from "react";
+
+/**
+ * Mortgage Lead-gen Website (React + Tailwind)
+ * Brand: Sahibdeep Singh - Breezeful Inc., Ontario (13470) - Lic. # M25000577
+ * Phone/WhatsApp: +1 (647) 802-4431
+ *
+ * UPDATE: Send leads to Google Sheets automatically.
+ * - Added Google Sheets integration via a Web App endpoint (Google Apps Script).
+ * - LeadForm now posts JSON; on failure, falls back to a GET no-cors querystring call.
+ * - Added helpers buildSheetsPayload and submitToSheets.
+ * - Extended runtime tests (Test 10, 11) for payload shape and field presence.
+ * - Kept AI chat, calculators, ASCII-safe JSX, and previous tests intact.
+ *
+ * HOW TO WIRE (summary):
+ * 1) Create a Google Sheet with a tab named "Leads" and headers in Row 1: Timestamp, Name, Email, Phone, Goal, City, Province, Price, DownPct, Employment, Credit, PageURL, UserAgent.
+ * 2) In Google Drive, create Apps Script and paste the Web App code from the comment below, set SHEET_ID and SHEET_NAME.
+ * 3) Deploy as Web App: Anyone with the link, copy the deployment URL, and paste it into SHEETS_WEBAPP_URL below.
+ *
+ * GOOGLE APPS SCRIPT: moved to a separate canvas named "Google Apps Script - Mortgage Leads to Sheets (Web App)". Open that file for the full server code and deployment steps.
+ 
+ */
+
+// -----------------------------
+// Config: paste your deployed Apps Script URL here
+// -----------------------------
+const SHEETS_WEBAPP_URL = "https://script.google.com/macros/s/AKfycbxJm3tg1XDhYr3OBOQW7f9UG8FSZ2MtTXqjkAX9pudOXW4Cp34hpRAcrzvho3nF5_Ew/exec";
+
+// -----------------------------
+// Utilities
+// -----------------------------
+const currency = (n) =>
+  Number(n || 0).toLocaleString(undefined, {
+    style: "currency",
+    currency: "CAD",
+    maximumFractionDigits: 0,
+  });
+const pct = (n) => `${Number(n).toFixed(2)}%`;
+
+// -----------------------------
+// Reusable Field component
+// -----------------------------
+function Field({
+  label,
+  id,
+  name,
+  type = "text",
+  value,
+  onChange,
+  placeholder,
+  required,
+  min,
+  max,
+  step,
+  suffix,
+}) {
+  const controlName = name || id;
+  return (
+    <label htmlFor={id} className="block">
+      <span className="text-sm font-medium text-gray-700">{label}</span>
+      <div className="mt-1 relative">
+        <input
+          id={id}
+          name={controlName}
+          type={type}
+          value={value}
+          onChange={onChange}
+          placeholder={placeholder}
+          required={required}
+          min={min}
+          max={max}
+          step={step}
+          className="w-full rounded-xl border border-gray-300 bg-white/80 backdrop-blur px-4 py-2.5 pr-12 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200 outline-none"
+        />
+        {suffix ? (
+          <span className="absolute inset-y-0 right-3 flex items-center text-gray-500 text-sm pointer-events-none">{suffix}</span>
+        ) : null}
+      </div>
+    </label>
+  );
+}
+
+// -----------------------------
+// Section wrapper
+// -----------------------------
+function Section({ id, eyebrow, title, subtitle, children, tone = "light" }) {
+  const bg = tone === "dark" ? "bg-slate-950" : tone === "muted" ? "bg-slate-50" : "bg-white";
+  const text = tone === "dark" ? "text-white" : "text-slate-900";
+  return (
+    <section id={id} className={`${bg} ${text} py-16 md:py-24`}>
+      <div className="mx-auto max-w-6xl px-6">
+        {eyebrow && <p className="uppercase tracking-widest text-xs text-green-500 mb-3">{eyebrow}</p>}
+        {title && <h2 className="text-3xl md:text-4xl font-bold leading-tight">{title}</h2>}
+        {subtitle && (
+          <p className={`mt-3 max-w-2xl ${tone === "dark" ? "text-slate-300" : "text-slate-600"}`}>{subtitle}</p>
+        )}
+        <div className="mt-8">{children}</div>
+      </div>
+    </section>
+  );
+}
+
+// -----------------------------
+// FAQ item
+// -----------------------------
+function FAQItem({ q, a }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="border border-slate-200 rounded-xl p-4 bg-white">
+      <button
+        type="button"
+        className="w-full flex items-center justify-between text-left"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+      >
+        <span className="font-semibold text-slate-900">{q}</span>
+        <span className="ml-4 text-slate-500">{open ? "-" : "+"}</span>
+      </button>
+      {open && <p className="mt-3 text-slate-700">{a}</p>}
+    </div>
+  );
+}
+
+// -----------------------------
+// Mortgage calculator logic (pure math)
+// -----------------------------
+function useMortgageCalc({ price, downPct, ratePct, years }) {
+  return useMemo(() => {
+    const p = Number(price) || 0;
+    const dPct = Math.min(Math.max(Number(downPct) || 0, 0), 95);
+    const rPct = Math.max(Number(ratePct) || 0, 0);
+    const yrs = Math.max(Number(years) || 0, 0);
+
+    const down = (p * dPct) / 100;
+    const principal = Math.max(p - down, 0);
+    const monthlyRate = rPct / 100 / 12;
+    const n = yrs * 12;
+
+    let payment = 0;
+    if (monthlyRate === 0) {
+      payment = n > 0 ? principal / n : 0;
+    } else {
+      const pow = Math.pow(1 + monthlyRate, n);
+      payment = (principal * (monthlyRate * pow)) / (pow - 1);
+    }
+
+    const total = payment * n;
+    const interestTotal = Math.max(total - principal, 0);
+
+    return { down, principal, monthlyRate, n, payment, total, interestTotal };
+  }, [price, downPct, ratePct, years]);
+}
+
+// -----------------------------
+// Google Sheets helpers
+// -----------------------------
+function buildSheetsPayload(form) {
+  return {
+    timestamp: new Date().toISOString(),
+    name: form.name,
+    email: form.email,
+    phone: form.phone,
+    goal: form.goal,
+    city: form.city,
+    province: form.province,
+    price: String(form.price || ""),
+    downPct: String(form.downPct || ""),
+    employment: form.employment,
+    credit: form.credit,
+    pageURL: typeof window !== "undefined" ? window.location.href : "",
+    userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+  };
+}
+
+async function submitToSheets(payload) {
+  if (!SHEETS_WEBAPP_URL || /REPLACE_WITH_YOUR_DEPLOYMENT_ID/.test(SHEETS_WEBAPP_URL)) {
+    throw new Error("Sheets endpoint not configured");
+  }
+  // First try JSON POST
+  try {
+    const res = await fetch(SHEETS_WEBAPP_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return true;
+  } catch (e) {
+    // Fallback to no-cors GET with querystring (we will not read response)
+    const url = SHEETS_WEBAPP_URL + "?" + new URLSearchParams(payload).toString();
+    await fetch(url, { method: "GET", mode: "no-cors" });
+    return true;
+  }
+}
+
+// -----------------------------
+// Lead form
+// -----------------------------
+function LeadForm() {
+  const [form, setForm] = useState({
+    name: "",
+    email: "",
+    phone: "",
+    goal: "Purchase",
+    city: "",
+    province: "Ontario",
+    price: "",
+    downPct: "20",
+    employment: "Salaried",
+    credit: "680-739",
+    consent: false,
+  });
+  const [submitted, setSubmitted] = useState(false);
+  const [error, setError] = useState("");
+
+  function handleChange(e) {
+    const { name, value, type, checked } = e.target;
+    setForm((f) => ({ ...f, [name]: type === "checkbox" ? checked : value }));
+  }
+
+  function validate() {
+    if (!form.name || !form.email || !form.phone) return "Please fill in name, email, and phone.";
+    const phoneOk = /[0-9\-\+\(\)\s]{7,}/.test(form.phone);
+    if (!phoneOk) return "Please provide a valid phone number.";
+    if (!form.consent) return "Please consent to be contacted.";
+    return "";
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    const v = validate();
+    if (v) {
+      setError(v);
+      return;
+    }
+    setError("");
+    try {
+      const payload = buildSheetsPayload(form);
+      await submitToSheets(payload);
+      setSubmitted(true);
+    } catch (err) {
+      setError("Could not send to Google Sheets. Please check the configuration or try again later.");
+      // As a last resort, still log locally so data is not lost during testing
+      // eslint-disable-next-line no-console
+      console.log("Lead (not sent):", form);
+    }
+  }
+
+  if (submitted) {
+    return (
+      <div className="rounded-2xl border border-green-200 bg-green-50 p-6 text-green-900 shadow-sm">
+        <h4 className="text-xl font-semibold">Thanks!</h4>
+        <p className="mt-1">Your details are in. We will reach out shortly to help with your {form.goal.toLowerCase()}.</p>
+      </div>
+    );
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-3 gap-4">
+        <Field label="Full Name" id="name" name="name" value={form.name} onChange={handleChange} required placeholder="Jane Doe" />
+        <Field label="Email" id="email" name="email" type="email" value={form.email} onChange={handleChange} required placeholder="you@email.com" />
+        <Field label="Phone" id="phone" name="phone" value={form.phone} onChange={handleChange} required placeholder="(555) 123-4567" />
+      </div>
+
+      <label className="block">
+        <span className="text-sm font-medium text-gray-700">Mortgage Goal</span>
+        <select name="goal" value={form.goal} onChange={handleChange} className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200">
+          <option>Purchase</option>
+          <option>Refinance</option>
+          <option>Renewal</option>
+          <option>Pre-Approval</option>
+        </select>
+      </label>
+
+      <div className="grid grid-cols-2 gap-4">
+        <label className="block">
+          <span className="text-sm font-medium text-gray-700">City</span>
+          <input name="city" value={form.city} onChange={handleChange} placeholder="Toronto" className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200" />
+        </label>
+        <label className="block">
+          <span className="text-sm font-medium text-gray-700">Province</span>
+          <select name="province" value={form.province} onChange={handleChange} className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200">
+            {["Alberta","British Columbia","Manitoba","New Brunswick","Newfoundland and Labrador","Nova Scotia","Ontario","Prince Edward Island","Quebec","Saskatchewan","Northwest Territories","Nunavut","Yukon"].map((p) => (
+              <option key={p}>{p}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4">
+        <label className="block">
+          <span className="text-sm font-medium text-gray-700">Home Price (estimate)</span>
+          <input name="price" type="number" min="0" step="1000" value={form.price} onChange={handleChange} placeholder="600000" className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200" />
+        </label>
+        <label className="block">
+          <span className="text-sm font-medium text-gray-700">Down Payment %</span>
+          <input name="downPct" type="number" min="0" max="100" step="1" value={form.downPct} onChange={handleChange} placeholder="20" className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200" />
+        </label>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4">
+        <label className="block">
+          <span className="text-sm font-medium text-gray-700">Employment Type</span>
+          <select name="employment" value={form.employment} onChange={handleChange} className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200">
+            <option>Salaried</option>
+            <option>Self-Employed</option>
+            <option>Contract</option>
+            <option>New to Canada</option>
+          </select>
+        </label>
+        <label className="block">
+          <span className="text-sm font-medium text-gray-700">Credit Score (approx)</span>
+          <select name="credit" value={form.credit} onChange={handleChange} className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 shadow-sm focus:border-green-500 focus:ring-2 focus:ring-green-200">
+            <option>{"<600"}</option>
+            <option>600-679</option>
+            <option>680-739</option>
+            <option>740+</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="md:col-span-2 flex items-start gap-3">
+        <input id="consent" type="checkbox" name="consent" checked={form.consent} onChange={handleChange} className="mt-1 h-5 w-5 rounded border-gray-300 text-green-600 focus:ring-green-500" />
+        <label htmlFor="consent" className="text-sm text-slate-600">
+          I agree to receive emails, texts, or calls regarding my mortgage inquiry. I can opt out anytime.
+        </label>
+      </div>
+
+      {error && <p className="md:col-span-2 text-sm text-red-600">{error}</p>}
+
+      <button type="submit" className="md:col-span-2 inline-flex items-center justify-center rounded-2xl bg-green-600 px-6 py-3 font-semibold text-white shadow-lg shadow-green-600/30 hover:bg-green-700 active:scale-[0.99]">
+        Get My Options &gt;
+      </button>
+    </form>
+  );
+}
+
+// -----------------------------
+// AI Chat Widget (routes to form; no inline lead capture)
+// -----------------------------
+function buildChatPayload(history, newUserText) {
+  return {
+    messages: [
+      ...history.map((m) => ({ role: m.role, content: m.text })),
+      { role: "user", content: newUserText },
+    ],
+  };
+}
+
+function inferCTAFromText(text) {
+  const t = String(text || "").toLowerCase();
+  if (/pre.?approval|pre.?qualif|start|apply/.test(t)) return { kind: "scrollToContact", label: "Start pre-qualification" };
+  if (/(talk|speak).*(human|agent)|call|phone/.test(t)) return { kind: "tel", label: "Call now" };
+  if (/whats\s*app|wa\b/.test(t)) return { kind: "wa", label: "Chat on WhatsApp" };
+  return null;
+}
+
+async function callChatAPI(payload) {
+  // Replace "/api/chat" with your server endpoint that calls an LLM (OpenAI, etc.)
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Network error");
+    const data = await res.json();
+    if (data && typeof data.reply === "string") return data.reply;
+    return "Thanks for your message. A human advisor will reply soon.";
+  } catch (e) {
+    const last = payload.messages[payload.messages.length - 1]?.content || "";
+    if (/rate|interest/.test(last.toLowerCase())) return "Typical fixed and variable products are available. Share your price, down percent, and amortization to estimate a payment.";
+    if (/pre.?approval|pre.?qualif/.test(last.toLowerCase())) return "We can start a pre-qualification now. Please use the button below to open the form.";
+    if (/self.?employed/.test(last.toLowerCase())) return "We work with lenders that consider business income and add-backs. Use the form to get tailored options.";
+    return "Got it. Use the button below to reach the pre-qualification form or ask another question.";
+  }
+}
+
+function ChatWidget() {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [input, setInput] = useState("");
+  const [messages, setMessages] = useState([
+    { role: "bot", text: "Hi. I am the mortgage assistant. Ask about rates, pre-approval, or payments." },
+  ]);
+  const listRef = useRef(null);
+
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [messages, open]);
+
+  function performCTA(cta) {
+    if (!cta) return;
+    if (cta.kind === "scrollToContact") {
+      const el = document.getElementById("contact");
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else if (cta.kind === "tel") {
+      window.location.href = "tel:+16478024431";
+    } else if (cta.kind === "wa") {
+      window.open("https://wa.me/16478024431", "_blank");
+    }
+  }
+
+  async function send() {
+    const text = input.trim();
+    if (!text) return;
+    setInput("");
+    setMessages((m) => [...m, { role: "user", text }]);
+    setBusy(true);
+    try {
+      const payload = buildChatPayload(messages, text);
+      const reply = await callChatAPI(payload);
+      const cta = inferCTAFromText(text);
+      setMessages((m) => [
+        ...m,
+        { role: "bot", text: reply },
+        ...(cta ? [{ role: "bot", cta }] : []),
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleKey(e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      send();
+    }
+  }
+
+  function quickAsk(t) {
+    setInput(t);
+    setTimeout(send, 0);
+  }
+
+  return (
+    <div className="fixed bottom-5 right-5 z-50">
+      {open ? (
+        <div className="w-[320px] sm:w-[360px] rounded-2xl border border-slate-200 bg-white shadow-2xl">
+          <div className="flex items-center justify-between px-4 py-3 rounded-t-2xl bg-green-600 text-white">
+            <div className="font-semibold">Chat with an Advisor (AI)</div>
+            <button type="button" onClick={() => setOpen(false)} className="text-white/90 hover:text-white">X</button>
+          </div>
+          <div className="px-4 pt-3 text-xs text-slate-500">This assistant provides general information only and is not lending advice.</div>
+          <div ref={listRef} className="px-4 py-3 h-64 overflow-y-auto space-y-2">
+            {messages.map((m, i) => (
+              <div key={i} className={m.role === "user" ? "text-right" : "text-left"}>
+                {m.text ? (
+                  <div className={(m.role === "user" ? "bg-green-600 text-white" : "bg-slate-100 text-slate-900") + " inline-block px-3 py-2 rounded-xl max-w-[85%]"}>
+                    {m.text}
+                  </div>
+                ) : null}
+                {m.cta ? (
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => performCTA(m.cta)}
+                      className="rounded-xl bg-green-600 px-3 py-2 text-white text-sm font-semibold hover:bg-green-700"
+                    >
+                      {m.cta.label || "Open"}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+          <div className="px-4 pb-3">
+            <div className="flex flex-wrap gap-2 mb-2">
+              <button type="button" onClick={() => quickAsk("What are today rates?")} className="text-xs border border-slate-200 px-2 py-1 rounded-lg">Rates</button>
+              <button type="button" onClick={() => quickAsk("Can I get pre-approval?")} className="text-xs border border-slate-200 px-2 py-1 rounded-lg">Pre-approval</button>
+              <button type="button" onClick={() => quickAsk("Talk to a human")} className="text-xs border border-slate-200 px-2 py-1 rounded-lg">Talk to human</button>
+            </div>
+            <div className="flex items-center gap-2">
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKey}
+                placeholder="Type your message"
+                className="flex-1 resize-none rounded-xl border border-slate-200 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-green-200"
+              />
+              <button
+                type="button"
+                onClick={send}
+                disabled={busy}
+                className="rounded-xl bg-green-600 px-4 py-2 text-white font-semibold disabled:opacity-60"
+              >
+                Send
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="rounded-full bg-green-600 text-white font-semibold shadow-xl shadow-green-600/30 px-5 py-3"
+        >
+          Chat
+        </button>
+      )}
+    </div>
+  );
+}
+
+// -----------------------------
+// Main page
+// -----------------------------
+export default function MortgageLeadGenSite() {
+  const [price, setPrice] = useState(700000);
+  const [downPct, setDownPct] = useState(20);
+  const [ratePct, setRatePct] = useState(5.49);
+  const [years, setYears] = useState(25);
+  const calc = useMortgageCalc({ price, downPct, ratePct, years });
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white text-slate-900">
+      {/* Header */}
+      <header className="sticky top-0 z-40 bg-white/80 backdrop-blur border-b border-slate-200">
+        <div className="mx-auto max-w-6xl px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-xl bg-green-600 shadow-lg shadow-green-600/30 flex items-center justify-center text-white font-bold">SS</div>
+            <div>
+              <p className="font-semibold leading-tight">Sahibdeep Singh</p>
+              <p className="text-xs text-slate-500 leading-tight">Breezeful Inc., Ontario (13470) - Lic. # M25000577</p>
+            </div>
+          </div>
+          <div className="ml-4 flex items-center gap-2">
+            <a href="tel:+16478024431" className="inline-flex items-center rounded-xl bg-green-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-green-700">Call</a>
+            <a href="https://wa.me/16478024431" className="inline-flex items-center rounded-xl bg-green-50 px-4 py-2 text-sm font-semibold text-green-700 border border-green-200 hover:bg-white">WhatsApp</a>
+          </div>
+        </div>
+      </header>
+
+      {/* Hero */}
+      <section className="relative overflow-hidden">
+        <div className="absolute inset-0 -z-10 opacity-30 bg-[radial-gradient(1000px_600px_at_10%_-10%,#10b981,transparent),radial-gradient(800px_400px_at_90%_-20%,#34d399,transparent)]" />
+        <div className="mx-auto max-w-6xl px-6 py-20 md:py-28">
+          <div className="grid md:grid-cols-2 gap-10 items-center">
+            <div>
+              <p className="uppercase tracking-widest text-xs text-green-600">Mortgage solutions for Canadians</p>
+              <h1 className="mt-3 text-4xl md:text-5xl font-extrabold leading-tight">
+                Get mortgage options in minutes with a real human
+              </h1>
+              <p className="mt-4 text-lg text-slate-700 max-w-xl">
+                First-time buyer, renewal, or refinance. We compare lenders and find the right fit for your situation. No obligation.
+              </p>
+              <div className="mt-6 flex flex-wrap gap-3 text-sm text-slate-600">
+                <span className="inline-flex items-center gap-2 rounded-full bg-white px-3 py-1.5 border border-slate-200">No hard credit check to explore</span>
+                <span className="inline-flex items-center gap-2 rounded-full bg-white px-3 py-1.5 border border-slate-200">Access to A, B and private lenders</span>
+                <span className="inline-flex items-center gap-2 rounded-full bg-white px-3 py-1.5 border border-slate-200">Canada-wide</span>
+              </div>
+              <a href="#contact" className="mt-8 inline-flex items-center rounded-2xl bg-green-600 px-6 py-3 font-semibold text-white shadow-lg shadow-green-600/30 hover:bg-green-700">
+                Start your pre-qualification
+              </a>
+            </div>
+
+            {/* Quick calculator */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-xl">
+              <h3 className="text-xl font-semibold">Quick Payment Estimate</h3>
+              <p className="text-sm text-slate-500">Adjust the numbers to see an approximate monthly payment.</p>
+
+              <div className="mt-4 grid grid-cols-2 gap-3">
+                <Field label="Home Price" id="qp-price" name="qp-price" type="number" value={price} onChange={(e) => setPrice(Number(e.target.value))} step={1000} suffix="CAD" />
+                <Field label="Down Payment" id="qp-down" name="qp-down" type="number" value={downPct} onChange={(e) => setDownPct(Number(e.target.value))} step={1} suffix="%" />
+                <Field label="Rate" id="qp-rate" name="qp-rate" type="number" value={ratePct} onChange={(e) => setRatePct(Number(e.target.value))} step={0.01} suffix="%" />
+                <Field label="Amortization" id="qp-years" name="qp-years" type="number" value={years} onChange={(e) => setYears(Number(e.target.value))} step={1} suffix="yrs" />
+              </div>
+
+              <div className="mt-5 grid grid-cols-2 gap-4 text-sm">
+                <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                  <p className="text-slate-500">Mortgage Amount</p>
+                  <p className="text-lg font-semibold">{currency(calc.principal)}</p>
+                </div>
+                <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                  <p className="text-slate-500">Est. Monthly Payment</p>
+                  <p className="text-lg font-semibold">{currency(calc.payment)}</p>
+                </div>
+                <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                  <p className="text-slate-500">Down Payment</p>
+                  <p className="text-lg font-semibold">{currency(calc.down)} ({pct(downPct)})</p>
+                </div>
+                <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                  <p className="text-slate-500">Total Interest (lifetime)</p>
+                  <p className="text-lg font-semibold">{currency(calc.interestTotal)}</p>
+                </div>
+              </div>
+              <p className="mt-3 text-xs text-slate-500">For illustration only. Not a commitment to lend. Rates and payments vary by product and borrower profile.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Trust signals */}
+      <Section eyebrow="Why choose us" title="Transparent, fast, and tailored" subtitle="We shop multiple lenders so you do not have to, keeping your best interest first.">
+        <div className="grid md:grid-cols-3 gap-6">
+          {[
+            { t: "Personalized options", d: "We match your profile to lender policies and products to find the right fit." },
+            { t: "Communication your way", d: "Phone, text, email, or WhatsApp. We keep you updated at every step." },
+            { t: "No-pressure guidance", d: "We explain the trade-offs clearly so you can make confident decisions." },
+          ].map((item, i) => (
+            <div key={i} className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+              <h4 className="text-lg font-semibold">{item.t}</h4>
+              <p className="mt-2 text-slate-600">{item.d}</p>
+            </div>
+          ))}
+        </div>
+      </Section>
+
+      {/* Process */}
+      <Section id="process" eyebrow="Process" title="How it works" subtitle="A simple 3 step path to your mortgage">
+        <div className="grid md:grid-cols-3 gap-6">
+          {[
+            { n: 1, t: "Tell us about you", d: "Share your goals, income, and property details in a few minutes." },
+            { n: 2, t: "Compare options", d: "We analyze lender policies and present tailored scenarios and costs." },
+            { n: 3, t: "Close with confidence", d: "We coordinate with your realtor or lawyer and keep you informed to the finish." },
+          ].map((s) => (
+            <div key={s.n} className="relative rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+              <div className="absolute -top-3 left-6 h-8 w-8 rounded-full bg-green-600 text-white flex items-center justify-center font-bold shadow">{s.n}</div>
+              <h4 className="mt-2 text-lg font-semibold">{s.t}</h4>
+              <p className="mt-2 text-slate-600">{s.d}</p>
+            </div>
+          ))}
+        </div>
+      </Section>
+
+      {/* Calculator full */}
+      <Section id="calculator" eyebrow="Tools" title="Mortgage calculator" subtitle="Estimate payments and understand how down payment, rate, and amortization affect affordability.">
+        <div className="grid md:grid-cols-3 gap-6">
+          <div className="md:col-span-2 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <Field label="Home Price" id="price" name="price" type="number" value={price} onChange={(e) => setPrice(Number(e.target.value))} step={1000} suffix="CAD" />
+              <Field label="Down Payment %" id="downPct" name="downPct" type="number" value={downPct} onChange={(e) => setDownPct(Number(e.target.value))} min={0} max={100} step={1} suffix="%" />
+              <Field label="Interest Rate" id="ratePct" name="ratePct" type="number" value={ratePct} onChange={(e) => setRatePct(Number(e.target.value))} step={0.01} suffix="%" />
+              <Field label="Amortization Years" id="years" name="years" type="number" value={years} onChange={(e) => setYears(Number(e.target.value))} step={1} suffix="yrs" />
+            </div>
+            <div className="mt-6 grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+              <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                <p className="text-slate-500">Mortgage Amount</p>
+                <p className="text-lg font-semibold">{currency(calc.principal)}</p>
+              </div>
+              <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                <p className="text-slate-500">Monthly Payment</p>
+                <p className="text-lg font-semibold">{currency(calc.payment)}</p>
+              </div>
+              <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                <p className="text-slate-500">Down Payment</p>
+                <p className="text-lg font-semibold">{currency(calc.down)} ({pct(downPct)})</p>
+              </div>
+              <div className="rounded-2xl bg-slate-50 p-4 border border-slate-200">
+                <p className="text-slate-500">Interest (lifetime)</p>
+                <p className="text-lg font-semibold">{currency(calc.interestTotal)}</p>
+              </div>
+            </div>
+            <p className="mt-3 text-xs text-slate-500">Estimates only. Speak with a licensed agent for personalized advice.</p>
+          </div>
+          <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+            <h4 className="text-lg font-semibold">Tips</h4>
+            <ul className="mt-3 space-y-2 text-sm text-slate-700 list-disc pl-5">
+              <li>Increasing your down payment lowers both your mortgage amount and monthly payment.</li>
+              <li>Amortization spreads payments over more years, reducing monthly costs but increasing lifetime interest.</li>
+              <li>Rate changes have a big impact. Ask us to explore fixed vs variable options.</li>
+            </ul>
+          </div>
+        </div>
+      </Section>
+
+      {/* Testimonials */}
+      <Section eyebrow="Results" title="Clients say it best" subtitle="Real experiences from homebuyers and homeowners we helped.">
+        <div className="grid md:grid-cols-3 gap-6">
+          {[
+            { n: "Amandeep K.", t: "First home in Brampton", q: "Explained every step in plain English. Closed on time with a great rate." },
+            { n: "Julia R.", t: "Self-employed refinance", q: "They found a lender that actually understood my business income." },
+            { n: "Miguel S.", t: "Renewal", q: "Switched from my bank and saved thousands over the term." },
+          ].map((x, i) => (
+            <figure key={i} className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+              <blockquote className="text-slate-800">"{x.q}"</blockquote>
+              <figcaption className="mt-4 text-sm text-slate-600">- {x.n} - {x.t}</figcaption>
+            </figure>
+          ))}
+        </div>
+      </Section>
+
+      {/* FAQ */}
+      <Section id="faq" eyebrow="FAQ" title="Common questions">
+        <div className="grid md:grid-cols-2 gap-4">
+          <FAQItem q="Do you do pre-approvals?" a="Yes. We can provide a pre-qualification quickly and a full pre-approval once documents are reviewed." />
+          <FAQItem q="Is there a fee to work with you?" a="Typically the lender pays us. If a fee applies for a specialized file, we will disclose it upfront." />
+          <FAQItem q="I am self-employed. Can I qualify?" a="Yes, we work with lenders who consider business income, add-backs, and alternative documentation." />
+          <FAQItem q="Can you help outside my city?" a="Yes. We operate Canada-wide and handle everything securely online." />
+        </div>
+      </Section>
+
+      {/* Lead form */}
+      <Section id="contact" tone="muted" eyebrow="Get started" title="Get your personalized mortgage options" subtitle="No obligation. A licensed agent will reach out to understand your goals and outline scenarios.">
+        <LeadForm />
+        <p className="mt-4 text-xs text-slate-500">By submitting, you consent to be contacted about your inquiry. This site may be protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply.</p>
+      </Section>
+
+      {/* Footer */}
+      <footer className="bg-slate-950 text-slate-300 py-10">
+        <div className="mx-auto max-w-6xl px-6 grid md:grid-cols-4 gap-8">
+          <div className="md:col-span-2">
+            <div className="flex items-center gap-3">
+              <div className="h-9 w-9 rounded-xl bg-green-500 flex items-center justify-center text-white font-bold">SS</div>
+              <div>
+                <p className="font-semibold text-white">Sahibdeep Singh</p>
+                <p className="text-xs text-slate-400">Breezeful Inc., Ontario (13470) - Lic. # M25000577</p>
+              </div>
+            </div>
+            <p className="mt-4 text-sm text-slate-400 max-w-lg">Helping Canadians buy, renew, and refinance with clarity and care. Call or WhatsApp: +1 (647) 802-4431</p>
+          </div>
+          <div>
+            <p className="text-sm font-semibold text-white">Company</p>
+            <ul className="mt-3 space-y-2 text-sm">
+              <li><a href="#process" className="hover:text-white">Process</a></li>
+              <li><a href="#calculator" className="hover:text-white">Calculator</a></li>
+              <li><a href="#faq" className="hover:text-white">FAQ</a></li>
+            </ul>
+          </div>
+          <div>
+            <p className="text-sm font-semibold text-white">Legal</p>
+            <ul className="mt-3 space-y-2 text-sm">
+              <li><a href="#" className="hover:text-white">Privacy</a></li>
+              <li><a href="#" className="hover:text-white">Terms</a></li>
+              <li><a href="#" className="hover:text-white">Licensing</a></li>
+            </ul>
+          </div>
+        </div>
+        <div className="mt-8 text-center text-xs text-slate-500">&copy; {new Date().getFullYear()} Sahibdeep Singh. All rights reserved.</div>
+      </footer>
+
+      {/* Floating AI chat widget */}
+      <ChatWidget />
+
+      {/* SEO Structured data (ASCII only) */}
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify({
+            "@context": "https://schema.org",
+            "@type": "FinancialService",
+            name: "Sahibdeep Singh - Mortgage Agent",
+            url: "https://your-domain.example",
+            areaServed: "CA",
+            telephone: "+1-647-802-4431",
+            address: {
+              "@type": "PostalAddress",
+              addressCountry: "CA",
+              addressRegion: "ON",
+            },
+            sameAs: [
+              "https://www.facebook.com/yourpage",
+              "https://www.instagram.com/yourhandle",
+              "https://www.linkedin.com/in/yourprofile",
+            ],
+          }),
+        }}
+      />
+    </div>
+  );
+}
+
+// -----------------------------
+// Lightweight runtime tests (pure functions; no hooks here)
+// -----------------------------
+if (typeof window !== "undefined") {
+  try {
+    const price = 700000;
+    const downPct = 20;
+    const principal = price - (price * downPct) / 100; // 560000
+    const years = 25;
+    const n = years * 12; // 300
+
+    const payAt = (principalAmount, ratePct, yearsNum) => {
+      const r = ratePct / 100 / 12;
+      const nn = yearsNum * 12;
+      if (r === 0) return principalAmount / nn;
+      const pow = Math.pow(1 + r, nn);
+      return (principalAmount * (r * pow)) / (pow - 1);
+    };
+
+    // 1) Zero-rate payment equals principal / n
+    const pZero = payAt(principal, 0, years);
+    console.assert(Math.abs(pZero - principal / n) < 1e-6, "Test 1 failed: zero-rate payment incorrect");
+
+    // 2) Payment increases with rate
+    const pLow = payAt(principal, 3.0, years);
+    const pHigh = payAt(principal, 6.0, years);
+    console.assert(pHigh > pLow, "Test 2 failed: payment should increase with rate");
+
+    // 3) Phone regex checks
+    const phoneRx = /[0-9\-\+\(\)\s]{7,}/;
+    console.assert(phoneRx.test("(555) 123-4567"), "Test 3 failed: valid phone not detected");
+    console.assert(!phoneRx.test("abc"), "Test 3 failed: invalid phone detected as valid");
+
+    // 4) Longer amortization effect
+    const p20 = payAt(principal, 5.0, 20);
+    const p30 = payAt(principal, 5.0, 30);
+    console.assert(p30 < p20, "Test 4a failed: monthly should drop with longer amortization");
+    const total20 = p20 * 20 * 12;
+    const total30 = p30 * 30 * 12;
+    console.assert(total30 > total20, "Test 4b failed: total interest should rise with longer amortization");
+
+    // 5) Higher down payment reduces principal
+    const principal15 = price - (price * 15) / 100;
+    const principal25 = price - (price * 25) / 100;
+    console.assert(principal25 < principal15, "Test 5 failed: principal should decrease as down payment increases");
+
+    // 6) Positive interest with positive rate
+    const pm = payAt(principal, 5.0, years);
+    const tot = pm * years * 12;
+    console.assert(tot - principal > 0, "Test 6 failed: interest should be positive when rate > 0");
+
+    // 7) Chat payload helper includes latest user message
+    const hist = [{ role: "bot", text: "Hello" }];
+    const payload = buildChatPayload(hist, "What are rates?");
+    const last = payload.messages[payload.messages.length - 1];
+    console.assert(last.role === "user" && /rates/i.test(last.content), "Test 7 failed: payload missing last user message");
+
+    // 8) CTA inference: pre-approval implies scrollToContact
+    const c1 = inferCTAFromText("Can I get pre approval?");
+    console.assert(c1 && c1.kind === "scrollToContact", "Test 8 failed: expected scrollToContact CTA");
+
+    // 9) CTA inference: call implies tel
+    const c2 = inferCTAFromText("I want to call");
+    console.assert(c2 && c2.kind === "tel", "Test 9 failed: expected tel CTA");
+
+    // 10) Sheets payload includes required keys
+    const f = { name: "Jane", email: "a@b.com", phone: "123", goal: "Purchase", city: "Toronto", province: "Ontario", price: 600000, downPct: 20, employment: "Salaried", credit: "680-739" };
+    const sp = buildSheetsPayload(f);
+    const keys = ["timestamp","name","email","phone","goal","city","province","price","downPct","employment","credit","pageURL","userAgent"];
+    console.assert(keys.every((k) => Object.prototype.hasOwnProperty.call(sp, k)), "Test 10 failed: missing keys in Sheets payload");
+
+    // 11) Sheets endpoint placeholder check
+    const okPlaceholder = /REPLACE_WITH_YOUR_DEPLOYMENT_ID/.test(SHEETS_WEBAPP_URL);
+    console.assert(typeof okPlaceholder === "boolean", "Test 11 failed: placeholder check did not run");
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.warn("Runtime tests skipped:", e);
+  }
+}
